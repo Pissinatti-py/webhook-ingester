@@ -1,38 +1,73 @@
-//! Storage seams. Two narrow traits (Interface Segregation) so a backend can implement
-//! only what it needs, and the handler depends on the traits — not on Redis directly
-//! (Dependency Inversion). `RedisStore` is production; `MemoryStore` is a real second
-//! implementation that proves the abstraction and lets unit tests run without Redis.
+//! Storage seam. One narrow trait — `EventSink` — that depends on the trait, not on Redis
+//! directly (Dependency Inversion). `RedisStore` is production; `MemoryStore` is a real
+//! second implementation that proves the abstraction and lets unit tests run without Redis.
 //!
-//! ponytail: these traits are a deliberate demo/SOLID choice, kept honest by having two
-//! implementations and the Redis-free test path. Don't add a third backend speculatively.
+//! Why one trait and not separate dedup/enqueue traits: the two must commit *atomically*.
+//! If the "seen" mark committed but the enqueue didn't (a crash or Redis error between
+//! them), the event would be marked seen yet never queued — lost forever, since the
+//! provider's retry now reads as a duplicate. You can't make two independent backends
+//! atomic, so the operation that must be atomic *is* the interface.
+//!
+//! ponytail: one trait, two impls. Don't add a third backend speculatively.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use redis::AsyncCommands;
+use redis::Script;
 
-/// Idempotency gate: returns `true` the first time an event id is seen within `ttl`,
-/// `false` for duplicates inside the window.
-#[async_trait]
-pub trait DedupStore: Send + Sync {
-    async fn first_seen(&self, id: &str, ttl: Duration) -> anyhow::Result<bool>;
+/// Outcome of an ingest attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ingest {
+    /// Fresh event, pushed onto the queue.
+    Queued,
+    /// Already seen within the dedup window — not re-queued.
+    Duplicate,
+    /// Queue is at/over `max_depth` (worker fell behind) — rejected, provider should retry.
+    Full,
 }
 
-/// Durable hand-off to the downstream worker.
+/// Atomic ingest: optionally reject when the queue is full, then mark `id` seen for `ttl`
+/// and — only if it was fresh — enqueue `payload`.
 #[async_trait]
-pub trait EventQueue: Send + Sync {
-    async fn enqueue(&self, payload: &[u8]) -> anyhow::Result<()>;
+pub trait EventSink: Send + Sync {
+    async fn ingest(
+        &self,
+        id: &str,
+        ttl: Duration,
+        payload: &[u8],
+        max_depth: u64,
+    ) -> anyhow::Result<Ingest>;
+
+    /// Liveness of the backing store, for the readiness probe.
+    async fn ping(&self) -> anyhow::Result<()>;
 }
 
-/// Redis-backed store: `SET dedup:<id> NX EX ttl` for dedup, `LPUSH queue` for the queue.
-/// Shares one multiplexed connection (it pipelines concurrent requests fine).
+/// Redis-backed store. Shares one multiplexed connection (it pipelines concurrent requests
+/// fine). Dedup + enqueue run as one Lua script so they commit atomically (see module docs).
 #[derive(Clone)]
 pub struct RedisStore {
     conn: redis::aio::MultiplexedConnection,
     queue: String,
 }
+
+/// Backpressure + dedup + enqueue, atomically:
+/// `-1` queue full · `1` fresh+queued · `0` duplicate. One round-trip.
+static INGEST: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r#"
+        if tonumber(ARGV[3]) > 0 and redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[3]) then
+            return -1
+        end
+        if redis.call('SET', KEYS[1], 1, 'NX', 'EX', ARGV[1]) then
+            redis.call('LPUSH', KEYS[2], ARGV[2])
+            return 1
+        end
+        return 0
+        "#,
+    )
+});
 
 impl RedisStore {
     pub async fn connect(url: &str, queue: String) -> anyhow::Result<Self> {
@@ -41,30 +76,44 @@ impl RedisStore {
             .await?;
         Ok(Self { conn, queue })
     }
-}
 
-#[async_trait]
-impl DedupStore for RedisStore {
-    async fn first_seen(&self, id: &str, ttl: Duration) -> anyhow::Result<bool> {
-        // SET dedup:<id> 1 NX EX ttl — first writer gets Some("OK"), duplicates get nil.
-        let res: Option<String> = redis::cmd("SET")
-            .arg(format!("dedup:{id}"))
-            .arg(1)
-            .arg("NX")
-            .arg("EX")
-            .arg(ttl.as_secs())
-            .query_async(&mut self.conn.clone())
-            .await?;
-        Ok(res.is_some())
+    /// Cheap clone bound to a different queue (shares the multiplexed connection). Used to
+    /// give each provider its own queue without opening a connection per provider.
+    pub fn with_queue(&self, queue: String) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            queue,
+        }
     }
 }
 
 #[async_trait]
-impl EventQueue for RedisStore {
-    async fn enqueue(&self, payload: &[u8]) -> anyhow::Result<()> {
-        self.conn
-            .clone()
-            .lpush::<_, _, ()>(&self.queue, payload)
+impl EventSink for RedisStore {
+    async fn ingest(
+        &self,
+        id: &str,
+        ttl: Duration,
+        payload: &[u8],
+        max_depth: u64,
+    ) -> anyhow::Result<Ingest> {
+        let code: i64 = INGEST
+            .key(format!("dedup:{id}"))
+            .key(&self.queue)
+            .arg(ttl.as_secs())
+            .arg(payload)
+            .arg(max_depth)
+            .invoke_async(&mut self.conn.clone())
+            .await?;
+        Ok(match code {
+            1 => Ingest::Queued,
+            -1 => Ingest::Full,
+            _ => Ingest::Duplicate,
+        })
+    }
+
+    async fn ping(&self) -> anyhow::Result<()> {
+        let _: () = redis::cmd("PING")
+            .query_async(&mut self.conn.clone())
             .await?;
         Ok(())
     }
@@ -89,16 +138,30 @@ impl MemoryStore {
 }
 
 #[async_trait]
-impl DedupStore for MemoryStore {
-    async fn first_seen(&self, id: &str, _ttl: Duration) -> anyhow::Result<bool> {
-        Ok(self.seen.lock().unwrap().insert(id.to_string()))
+impl EventSink for MemoryStore {
+    async fn ingest(
+        &self,
+        id: &str,
+        _ttl: Duration,
+        payload: &[u8],
+        max_depth: u64,
+    ) -> anyhow::Result<Ingest> {
+        // Hold the queue lock across the dedup check so the whole op is atomic, mirroring
+        // the Lua script. ponytail: simple coarse lock; a test backend has no throughput
+        // concern that would justify finer locking.
+        let mut queue = self.queue.lock().unwrap();
+        if max_depth > 0 && queue.len() as u64 >= max_depth {
+            return Ok(Ingest::Full);
+        }
+        if self.seen.lock().unwrap().insert(id.to_string()) {
+            queue.push(payload.to_vec());
+            Ok(Ingest::Queued)
+        } else {
+            Ok(Ingest::Duplicate)
+        }
     }
-}
 
-#[async_trait]
-impl EventQueue for MemoryStore {
-    async fn enqueue(&self, payload: &[u8]) -> anyhow::Result<()> {
-        self.queue.lock().unwrap().push(payload.to_vec());
+    async fn ping(&self) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -111,12 +174,31 @@ mod tests {
     async fn memory_dedup_and_enqueue() {
         let s = MemoryStore::new();
         let ttl = Duration::from_secs(60);
-        assert!(s.first_seen("a", ttl).await.unwrap()); // first time
-        assert!(!s.first_seen("a", ttl).await.unwrap()); // duplicate
-        assert!(s.first_seen("b", ttl).await.unwrap()); // different id
+        assert_eq!(
+            s.ingest("a", ttl, b"a-body", 0).await.unwrap(),
+            Ingest::Queued
+        );
+        assert_eq!(
+            s.ingest("a", ttl, b"a-body", 0).await.unwrap(),
+            Ingest::Duplicate // dup -> NOT queued
+        );
+        assert_eq!(
+            s.ingest("b", ttl, b"b-body", 0).await.unwrap(),
+            Ingest::Queued
+        );
 
-        s.enqueue(b"payload").await.unwrap();
-        assert_eq!(s.drain(), vec![b"payload".to_vec()]);
+        // only the two fresh events are on the queue; the duplicate added nothing
+        assert_eq!(s.drain(), vec![b"a-body".to_vec(), b"b-body".to_vec()]);
         assert!(s.drain().is_empty()); // drained
+    }
+
+    #[tokio::test]
+    async fn memory_backpressure_rejects_when_full() {
+        let s = MemoryStore::new();
+        let ttl = Duration::from_secs(60);
+        // cap of 1: first fresh event queues, the next is rejected as Full
+        assert_eq!(s.ingest("a", ttl, b"x", 1).await.unwrap(), Ingest::Queued);
+        assert_eq!(s.ingest("b", ttl, b"y", 1).await.unwrap(), Ingest::Full);
+        assert_eq!(s.drain(), vec![b"x".to_vec()]);
     }
 }

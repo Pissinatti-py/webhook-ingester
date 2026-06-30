@@ -1,0 +1,29 @@
+[package]
+name = "webhook-ingester"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "webhook_ingester"
+path = "src/lib.rs"
+
+[[bin]]
+name = "webhook-ingester"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+redis = { version = "0.25", features = ["tokio-comp"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+anyhow = "1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.12", default-features = false }
